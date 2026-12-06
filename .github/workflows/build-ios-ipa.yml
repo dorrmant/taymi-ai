@@ -34,17 +34,15 @@ jobs:
       - name: Compile unsigned iOS App.app (no Apple Developer account required)
         working-directory: web/ios/App
         run: |
-          xcodebuild \
+          xcodebuild build \
             -project App.xcodeproj \
             -scheme App \
             -configuration Release \
-            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES \
-            build
+            CODE_SIGN_IDENTITY=""
 
       - name: Package TAYMI-AI-unsigned.ipa
         working-directory: web/ios/App
