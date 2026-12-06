@@ -1,0 +1,18 @@
+{
+  "name": "TAYMI AI",
+  "short_name": "TAYMI AI",
+  "description": "Research across 124 works of Ibn Taymiyya with direct Arabic citations.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#06080c",
+  "theme_color": "#d4af37",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/neofetch-emblem.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

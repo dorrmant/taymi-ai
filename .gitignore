@@ -1,0 +1,14 @@
+node_modules/
+.next/
+out/
+.wrangler/
+.venv/
+__pycache__/
+corpus/
+data/
+.dev.vars
+.env*
+.local-server.mjs
+web/ios/App/build/
+web/ios/App/Payload/
+*.ipa

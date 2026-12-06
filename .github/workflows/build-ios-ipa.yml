@@ -1,0 +1,62 @@
+name: Build Unsigned iOS IPA (KSign Ready)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - ".github/workflows/build-ios-ipa.yml"
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies & build static bundle
+        working-directory: web
+        env:
+          NEXT_PUBLIC_API_URL: https://ibn-taymiyya-api.sujalffss4.workers.dev
+        run: |
+          npm ci
+          npm run build
+          npx cap sync ios
+
+      - name: Compile unsigned iOS App.app (no Apple Developer account required)
+        working-directory: web/ios/App
+        run: |
+          xcodebuild \
+            -project App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Package TAYMI-AI-unsigned.ipa
+        working-directory: web/ios/App
+        run: |
+          rm -rf Payload TAYMI-AI-unsigned.ipa
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/App.app Payload/
+          zip -r -y TAYMI-AI-unsigned.ipa Payload
+
+      - name: Upload TAYMI-AI-unsigned.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TAYMI-AI-unsigned-ipa
+          path: web/ios/App/TAYMI-AI-unsigned.ipa
+          retention-days: 30

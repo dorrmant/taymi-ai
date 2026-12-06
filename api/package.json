@@ -1,0 +1,18 @@
+{
+  "name": "ibn-taymiyya-api",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "esbuild src/local-server.ts --bundle --platform=node --format=esm --external:node:sqlite --outfile=.local-server.mjs && node .local-server.mjs",
+    "dev:wrangler": "wrangler dev -e local --port 8787 --ip 127.0.0.1",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261203.1",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5",
+    "wrangler": "^4.171.0"
+  }
+}

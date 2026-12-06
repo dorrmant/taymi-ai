@@ -1,0 +1,8 @@
+{
+  "appId": "ai.taymi.app",
+  "appName": "TAYMI AI",
+  "webDir": "out",
+  "server": {
+    "androidScheme": "https"
+  }
+}
