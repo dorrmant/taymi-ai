@@ -248,7 +248,7 @@ export async function renderCitationToCanvas(params: {
   const footerHeight = 96;
   const bottomPad = 56;
 
-  // Enforce at least 1.35x book-page aspect floor when short, or grow naturally for long passages
+  // Enforce at least 760px height and cap below WebKit/iOS 16.7M pixel canvas surface ceiling
   const naturalHeight =
     topPad +
     runningHeaderHeight +
@@ -259,7 +259,7 @@ export async function renderCitationToCanvas(params: {
     englishBlockHeight +
     footerHeight +
     bottomPad;
-  const height = Math.max(760, naturalHeight);
+  const height = Math.min(14000, Math.max(760, naturalHeight));
 
   const canvas = document.createElement("canvas");
   canvas.width = width;

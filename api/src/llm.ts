@@ -34,9 +34,9 @@ export async function expandQueryToArabic(query: string, env: Env): Promise<Quer
           Authorization: `Bearer ${env.GROQ_API_KEY}`,
         },
         body: JSON.stringify({
-          model: env.GROQ_FAST_MODEL || "llama-3.1-8b-instant",
+          model: env.GROQ_FAST_MODEL || "qwen/qwen3.8-27b",
           temperature: 0,
-          max_tokens: 220,
+          max_tokens: 450,
           response_format: { type: "json_object" },
           messages: [
             { role: "system", content: EXPANSION_SYSTEM_PROMPT },
@@ -172,7 +172,7 @@ async function streamFromGroq(
     body: JSON.stringify({
       model,
       temperature: 0.15,
-      max_tokens: 1800,
+      max_tokens: 4096,
       stream: true,
       messages: [
         { role: "system", content: systemPrompt },
@@ -310,19 +310,19 @@ export async function streamGroundedResearch(params: {
       emit,
       compModel.includes("3.6") || compModel.includes("3.5-flash")
     );
-    if (ok) return { modelUsed: compModel, fullText };
+    if (ok && fullText.trim().length > 0) return { modelUsed: compModel, fullText };
   }
 
   if (env.GROQ_API_KEY) {
-    const model = env.GROQ_REASON_MODEL || "llama-3.3-70b-versatile";
+    const model = env.GROQ_REASON_MODEL || "openai/gpt-oss-120b";
     const ok = await streamFromGroq(systemPrompt, userPrompt, model, env.GROQ_API_KEY, emit);
-    if (ok) return { modelUsed: model, fullText };
+    if (ok && fullText.trim().length > 0) return { modelUsed: model, fullText };
   }
 
   if (env.GEMINI_API_KEY) {
     const fastModel = "gemini-3.1-flash-lite";
     const ok = await streamFromGemini(systemPrompt, userPrompt, fastModel, env.GEMINI_API_KEY, emit, false);
-    if (ok) return { modelUsed: fastModel, fullText };
+    if (ok && fullText.trim().length > 0) return { modelUsed: fastModel, fullText };
   }
 
   const offlineMsg =
@@ -347,9 +347,9 @@ export async function translatePassage(
           Authorization: `Bearer ${env.GROQ_API_KEY}`,
         },
         body: JSON.stringify({
-          model: env.GROQ_FAST_MODEL || "llama-3.1-8b-instant",
+          model: env.GROQ_FAST_MODEL || "qwen/qwen3.8-27b",
           temperature: 0.1,
-          max_tokens: 900,
+          max_tokens: 1500,
           messages: [{ role: "user", content: prompt }],
         }),
       });

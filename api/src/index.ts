@@ -152,7 +152,10 @@ export default {
         return jsonResp({ error: "Translation unavailable (no LLM key configured)" }, env, 503);
       }
 
-      await setCachedAnswer(env.DB, cacheKey, id, [], translation, "gemini-3.1-flash-lite");
+      const modelTag = env.GROQ_API_KEY
+        ? env.GROQ_FAST_MODEL || "qwen/qwen3.8-27b"
+        : "gemini-3.1-flash-lite";
+      await setCachedAnswer(env.DB, cacheKey, id, [], translation, modelTag);
       return jsonResp({ translation, cached: false }, env);
     }
 

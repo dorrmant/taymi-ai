@@ -66,5 +66,9 @@
 	</array>
 	<key>UIViewControllerBasedStatusBarAppearance</key>
 	<true/>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>TAYMI AI saves exported citation book cards to your Photo Library.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>TAYMI AI needs Photo Library access to save exported citation book cards.</string>
 </dict>
 </plist>
