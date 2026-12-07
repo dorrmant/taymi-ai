@@ -10,25 +10,39 @@ const HISTORY_KEY = "taymi_ai_history_v1";
 
 const SAMPLE_QUESTIONS = [
   "What did Ibn Taymiyya say about Bengalis?",
-  "What was Ibn Taymiyya's ruling regarding fighting the Mongols?",
+  "Majmu al-Fatawa vol 3 page 45",
   "How does Ibn Taymiyya reconcile reason and revelation in Dar' Ta'arud?",
   "ما حكم الحلف بغير الله عند ابن تيمية؟",
 ];
 
+type LlmEngine = "groq" | "groq-fast" | "gemini";
+
+interface ResolvedFilter {
+  bookId?: string | null;
+  bookTitle?: string | null;
+  vol?: number | null;
+  page?: number | null;
+}
+
 interface HistoryItem {
   query: string;
   mode: "ask" | "search";
-  depth: "fast" | "deep";
+  engine?: LlmEngine;
   bookId: string;
+  vol?: string;
+  page?: string;
 }
 
 export default function HomePage() {
   const [mode, setMode] = useState<"ask" | "search">("ask");
-  const [depth, setDepth] = useState<"fast" | "deep">("fast");
+  const [engine, setEngine] = useState<LlmEngine>("groq");
   const [query, setQuery] = useState("");
   const [selectedBook, setSelectedBook] = useState("");
+  const [volInput, setVolInput] = useState("");
+  const [pageInput, setPageInput] = useState("");
   const [books, setBooks] = useState<BookSummary[]>([]);
   const [sources, setSources] = useState<SourceCitation[]>([]);
+  const [resolvedFilter, setResolvedFilter] = useState<ResolvedFilter | null>(null);
   const [highlightTerms, setHighlightTerms] = useState<string[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [nextOffset, setNextOffset] = useState(0);
@@ -127,15 +141,19 @@ export default function HomePage() {
   }
 
   async function fetchMoreScans() {
-    if (!query.trim() || loadingMore || !hasMore) return;
+    if ((!query.trim() && !selectedBook && !volInput.trim() && !pageInput.trim()) || loadingMore || !hasMore) {
+      return;
+    }
     setLoadingMore(true);
     try {
       const params = new URLSearchParams({
-        q: query.trim(),
         limit: "10",
         offset: String(nextOffset),
       });
+      if (query.trim()) params.set("q", query.trim());
       if (selectedBook) params.set("book_id", selectedBook);
+      if (volInput.trim()) params.set("vol", volInput.trim());
+      if (pageInput.trim()) params.set("page", pageInput.trim());
 
       const resp = await fetch(`${API_BASE}/api/search?${params.toString()}`);
       const data = (await resp.json()) as {
@@ -165,15 +183,20 @@ export default function HomePage() {
     e?: React.FormEvent,
     overrideQuery?: string,
     overrideMode?: "ask" | "search",
-    overrideDepth?: "fast" | "deep",
-    overrideBook?: string
+    overrideEngine?: LlmEngine,
+    overrideBook?: string,
+    overrideVol?: string,
+    overridePage?: string
   ) {
     e?.preventDefault();
     const q = (overrideQuery ?? query).trim();
     const activeMode = overrideMode ?? mode;
-    const activeDepth = overrideDepth ?? depth;
+    const activeEngine = overrideEngine ?? engine;
+    const activeDepth: "fast" | "deep" = activeEngine === "groq-fast" ? "fast" : "deep";
     const activeBook = overrideBook ?? selectedBook;
-    if (!q) return;
+    const activeVol = (overrideVol ?? volInput).trim();
+    const activePage = (overridePage ?? pageInput).trim();
+    if (!q && !activeBook && !activeVol && !activePage) return;
 
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -181,11 +204,14 @@ export default function HomePage() {
 
     setQuery(q);
     if (overrideMode) setMode(overrideMode);
-    if (overrideDepth) setDepth(overrideDepth);
+    if (overrideEngine) setEngine(overrideEngine);
     if (overrideBook !== undefined) setSelectedBook(overrideBook);
+    if (overrideVol !== undefined) setVolInput(overrideVol);
+    if (overridePage !== undefined) setPageInput(overridePage);
 
     setError(null);
     setSources([]);
+    setResolvedFilter(null);
     setHighlightTerms([]);
     setHasMore(false);
     setNextOffset(0);
@@ -197,17 +223,38 @@ export default function HomePage() {
     setHighlightedRef(null);
     setIsLoading(true);
 
-    pushHistory({ query: q, mode: activeMode, depth: activeDepth, bookId: activeBook });
+    const historyLabel =
+      q ||
+      [
+        books.find((b) => b.book_id === activeBook)?.title_en || activeBook,
+        activeVol ? `Vol.${activeVol}` : "",
+        activePage ? `p.${activePage}` : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+
+    pushHistory({
+      query: historyLabel,
+      mode: activeMode,
+      engine: activeEngine,
+      bookId: activeBook,
+      vol: activeVol,
+      page: activePage,
+    });
 
     try {
       if (activeMode === "search") {
-        const params = new URLSearchParams({ q, limit: "10", offset: "0" });
+        const params = new URLSearchParams({ limit: "10", offset: "0" });
+        if (q) params.set("q", q);
         if (activeBook) params.set("book_id", activeBook);
+        if (activeVol) params.set("vol", activeVol);
+        if (activePage) params.set("page", activePage);
         const resp = await fetch(`${API_BASE}/api/search?${params.toString()}`, {
           signal: controller.signal,
         });
         const data = (await resp.json()) as {
           sources?: SourceCitation[];
+          resolvedFilter?: ResolvedFilter;
           hasMore?: boolean;
           nextOffset?: number;
           exactKeywordCount?: number;
@@ -217,6 +264,7 @@ export default function HomePage() {
         if (!resp.ok) throw new Error(data.error || "Search failed");
         const fetched = data.sources ?? [];
         setSources(fetched);
+        setResolvedFilter(data.resolvedFilter ?? null);
         setHasMore(Boolean(data.hasMore));
         setNextOffset(data.nextOffset ?? fetched.length);
         setExactHits(data.exactKeywordCount ?? null);
@@ -228,13 +276,19 @@ export default function HomePage() {
         return;
       }
 
+      const parsedVol = activeVol && /^\d+$/.test(activeVol) ? Number(activeVol) : null;
+      const parsedPage = activePage && /^\d+$/.test(activePage) ? Number(activePage) : null;
+
       const resp = await fetch(`${API_BASE}/api/ask`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           query: q,
           book_id: activeBook || undefined,
+          vol: parsedVol,
+          page: parsedPage,
           depth: activeDepth,
+          provider: activeEngine,
         }),
         signal: controller.signal,
       });
@@ -272,6 +326,9 @@ export default function HomePage() {
             const srcs = (payload.sources as SourceCitation[]) ?? [];
             const exp = payload.expansion as { arabic_exact?: string[]; arabic_broad?: string[] } | undefined;
             setSources(srcs);
+            if (payload.resolvedFilter) {
+              setResolvedFilter(payload.resolvedFilter as ResolvedFilter);
+            }
             setCached(Boolean(payload.cached));
             setHasMore(Boolean(payload.hasMore));
             setNextOffset(typeof payload.nextOffset === "number" ? payload.nextOffset : srcs.length);
@@ -399,48 +456,81 @@ export default function HomePage() {
               <div className="font-mono-tech inline-flex rounded-xl border border-white/[0.08] bg-[#06080c] p-1 text-[10px]">
                 <button
                   type="button"
-                  onClick={() => setDepth("fast")}
+                  onClick={() => setEngine("groq")}
                   className={`rounded-lg px-2.5 py-1 font-medium transition ${
-                    depth === "fast"
-                      ? "bg-white/15 text-teal-200"
+                    engine === "groq"
+                      ? "bg-teal-400/20 text-teal-200"
                       : "text-slate-500 hover:text-slate-300"
                   }`}
-                  title="Fast streaming with Gemini 3.1 Flash-Lite"
+                  title="Groq openai/gpt-oss-120b · 12 passages + deep reasoning"
                 >
-                  FAST // LITE
+                  GROQ // 120B
                 </button>
                 <button
                   type="button"
-                  onClick={() => setDepth("deep")}
+                  onClick={() => setEngine("groq-fast")}
                   className={`rounded-lg px-2.5 py-1 font-medium transition ${
-                    depth === "deep"
+                    engine === "groq-fast"
+                      ? "bg-emerald-400/20 text-emerald-200"
+                      : "text-slate-500 hover:text-slate-300"
+                  }`}
+                  title="Groq qwen/qwen3.8-27b · ultra-fast streaming"
+                >
+                  GROQ // 27B
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEngine("gemini")}
+                  className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                    engine === "gemini"
                       ? "bg-amber-400/20 text-amber-200"
                       : "text-slate-500 hover:text-slate-300"
                   }`}
-                  title="Deeper reasoning & 12-passage synthesis with Gemini 3.6 Flash"
+                  title="Gemini 3.6 Flash · 12-passage synthesis (falls back to Groq)"
                 >
-                  DEEP // 3.6
+                  GEMINI // 3.6
                 </button>
               </div>
             )}
           </div>
 
-          <select
-            value={selectedBook}
-            onChange={(e) => setSelectedBook(e.target.value)}
-            className="font-mono-tech max-w-xs rounded-xl border border-white/10 bg-[#06080c] px-3 py-2 text-[11px] text-slate-200 focus:border-amber-400/60 focus:outline-none"
-          >
-            <option value="">SCOPE: ALL WORKS ({books.length || 124})</option>
-            {books.map((b) => {
-              const showAr = b.title_ar && !b.title_ar.startsWith("0728IbnTaymiyya.");
-              return (
-                <option key={b.book_id} value={b.book_id}>
-                  {b.title_en}
-                  {showAr ? ` (${b.title_ar})` : ""}
-                </option>
-              );
-            })}
-          </select>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={selectedBook}
+              onChange={(e) => setSelectedBook(e.target.value)}
+              className="font-mono-tech max-w-[240px] rounded-xl border border-white/10 bg-[#06080c] px-3 py-2 text-[11px] text-slate-200 focus:border-amber-400/60 focus:outline-none sm:max-w-xs"
+            >
+              <option value="">SCOPE: ALL WORKS ({books.length || 124})</option>
+              {books.map((b) => {
+                const showAr = b.title_ar && !b.title_ar.startsWith("0728IbnTaymiyya.");
+                return (
+                  <option key={b.book_id} value={b.book_id}>
+                    {b.title_en}
+                    {showAr ? ` (${b.title_ar})` : ""}
+                  </option>
+                );
+              })}
+            </select>
+
+            <input
+              type="text"
+              inputMode="numeric"
+              value={volInput}
+              onChange={(e) => setVolInput(e.target.value.replace(/[^\d]/g, ""))}
+              placeholder="Vol"
+              aria-label="Volume number"
+              className="font-mono-tech w-16 rounded-xl border border-white/10 bg-[#06080c] px-2.5 py-2 text-center text-[11px] text-slate-200 placeholder-slate-500 focus:border-amber-400/60 focus:outline-none"
+            />
+            <input
+              type="text"
+              inputMode="numeric"
+              value={pageInput}
+              onChange={(e) => setPageInput(e.target.value.replace(/[^\d]/g, ""))}
+              placeholder="Page"
+              aria-label="Page number"
+              className="font-mono-tech w-16 rounded-xl border border-white/10 bg-[#06080c] px-2.5 py-2 text-center text-[11px] text-slate-200 placeholder-slate-500 focus:border-amber-400/60 focus:outline-none"
+            />
+          </div>
         </div>
 
         <form onSubmit={(e) => runQuery(e)} className="flex flex-col gap-3 sm:flex-row">
@@ -464,7 +554,7 @@ export default function HomePage() {
               maxLength={500}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="ask ibn taymiyyah..."
+              placeholder="ask or jump by book, vol & page (e.g. Majmu al-Fatawa vol 3 p 45)..."
               className="min-w-[180px] flex-1 bg-transparent py-1 text-sm text-slate-100 placeholder-slate-500 focus:outline-none"
             />
           </div>
@@ -479,7 +569,7 @@ export default function HomePage() {
           ) : (
             <button
               type="submit"
-              disabled={!query.trim()}
+              disabled={!query.trim() && !selectedBook && !volInput.trim() && !pageInput.trim()}
               className="font-mono-tech rounded-xl border border-amber-300/40 bg-gradient-to-r from-amber-400 via-amber-300 to-teal-300 px-7 py-3.5 text-xs font-bold tracking-wider text-slate-950 uppercase shadow-[0_0_25px_-6px_rgba(212,175,55,0.5)] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
             >
               {mode === "ask" ? "Ask" : "Scan"}
@@ -509,7 +599,9 @@ export default function HomePage() {
               <button
                 key={`${h.query}-${i}`}
                 type="button"
-                onClick={() => runQuery(undefined, h.query, h.mode, h.depth, h.bookId)}
+                onClick={() =>
+                  runQuery(undefined, h.query, h.mode, h.engine || "groq", h.bookId, h.vol ?? "", h.page ?? "")
+                }
                 className="max-w-[230px] truncate rounded-md border border-white/[0.07] bg-white/[0.02] px-2.5 py-1 text-[11px] text-slate-400 transition hover:border-teal-400/40 hover:text-teal-200"
                 title={h.query}
               >
@@ -551,9 +643,22 @@ export default function HomePage() {
         {(sources.length > 0 || exactHits !== null) && (
           <section className={`space-y-4 ${mode === "ask" ? "lg:col-span-5" : ""}`}>
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-2">
-              <h2 className="font-mono-tech text-xs font-semibold tracking-widest text-amber-200/90 uppercase">
-                Verified Citations ({sources.length})
-              </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-mono-tech text-xs font-semibold tracking-widest text-amber-200/90 uppercase">
+                  Verified Citations ({sources.length})
+                </h2>
+                {resolvedFilter && (resolvedFilter.bookTitle || resolvedFilter.vol || resolvedFilter.page) && (
+                  <span className="font-mono-tech rounded-md border border-teal-400/30 bg-teal-400/10 px-2 py-0.5 text-[10px] text-teal-200">
+                    {[
+                      resolvedFilter.bookTitle,
+                      resolvedFilter.vol ? `Vol. ${resolvedFilter.vol}` : null,
+                      resolvedFilter.page ? `p. ${resolvedFilter.page}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                )}
+              </div>
               {exactHits !== null && (
                 <span className="font-mono-tech text-[11px] text-slate-400">
                   EXACT HITS: <strong className="text-teal-300">{exactHits}</strong>

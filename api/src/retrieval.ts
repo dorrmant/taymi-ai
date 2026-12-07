@@ -72,17 +72,28 @@ export async function searchFts(
   db: D1Database,
   terms: string[],
   bookId?: string,
-  limit = 20
+  limit = 20,
+  vol?: number | null
 ): Promise<Array<{ id: string; rank: number }>> {
   const matchExpr = buildFtsMatchQuery(terms);
   if (!matchExpr) return [];
 
-  let sql = `
-    SELECT chunks_fts.id AS id, bm25(chunks_fts) AS rank
-    FROM chunks_fts
-    WHERE chunks_fts MATCH ?
-  `;
-  const binds: unknown[] = [matchExpr];
+  const needsChunkJoin = vol !== null && vol !== undefined;
+  let sql = needsChunkJoin
+    ? `
+      SELECT chunks_fts.id AS id, bm25(chunks_fts) AS rank
+      FROM chunks_fts
+      JOIN chunks c ON c.id = chunks_fts.id
+      WHERE chunks_fts MATCH ?
+        AND c.vol_start <= ? AND c.vol_end >= ?
+    `
+    : `
+      SELECT chunks_fts.id AS id, bm25(chunks_fts) AS rank
+      FROM chunks_fts
+      WHERE chunks_fts MATCH ?
+    `;
+
+  const binds: unknown[] = needsChunkJoin ? [matchExpr, vol, vol] : [matchExpr];
   if (bookId) {
     sql += " AND chunks_fts.book_id = ?";
     binds.push(bookId);
@@ -96,6 +107,87 @@ export async function searchFts(
   } catch {
     return [];
   }
+}
+
+async function lookupCitationRows(
+  db: D1Database,
+  params: {
+    bookId?: string;
+    vol?: number | null;
+    page?: number | null;
+    limit: number;
+    offset: number;
+  }
+): Promise<{ rows: DbChunkRow[]; hasMore: boolean }> {
+  const { bookId, vol, page, limit, offset } = params;
+  const where: string[] = [];
+  const binds: unknown[] = [];
+
+  if (bookId) {
+    where.push("c.book_id = ?");
+    binds.push(bookId);
+  }
+  if (vol !== null && vol !== undefined) {
+    where.push("c.vol_start <= ? AND c.vol_end >= ?");
+    binds.push(vol, vol);
+  }
+  if (page !== null && page !== undefined) {
+    if (vol !== null && vol !== undefined) {
+      where.push(
+        `((c.vol_start = c.vol_end AND CAST(c.page_start AS INTEGER) <= ? AND CAST(c.page_end AS INTEGER) >= ?)
+          OR (c.vol_start < c.vol_end AND ((c.vol_start = ? AND CAST(c.page_start AS INTEGER) <= ?)
+          OR (c.vol_end = ? AND CAST(c.page_end AS INTEGER) >= ?))))`
+      );
+      binds.push(page, page, vol, page, vol, page);
+    } else {
+      where.push("CAST(c.page_start AS INTEGER) <= ? AND CAST(c.page_end AS INTEGER) >= ?");
+      binds.push(page, page);
+    }
+  }
+
+  if (where.length === 0) return { rows: [], hasMore: false };
+
+  const baseSelect = `
+    SELECT c.id, c.book_id, c.chunk_index, c.vol_start, c.page_start,
+           c.vol_end, c.page_end, c.breadcrumb, c.text_original,
+           b.title_ar, b.title_en, b.edition_info
+    FROM chunks c
+    JOIN books b ON b.book_id = c.book_id
+  `;
+
+  const sql = `${baseSelect}
+    WHERE ${where.join(" AND ")}
+    ORDER BY b.word_count DESC, c.chunk_index ASC
+    LIMIT ? OFFSET ?`;
+
+  const res = await db
+    .prepare(sql)
+    .bind(...binds, limit + 1, offset)
+    .all<DbChunkRow>();
+  let results = res.results ?? [];
+
+  // Fallback: if a specific page missed (e.g., blank section title page) within a matched book+vol, return closest pages
+  if (results.length === 0 && offset === 0 && page !== null && page !== undefined && bookId) {
+    const fbWhere = ["c.book_id = ?"];
+    const fbBinds: unknown[] = [bookId];
+    if (vol !== null && vol !== undefined) {
+      fbWhere.push("c.vol_start <= ? AND c.vol_end >= ?");
+      fbBinds.push(vol, vol);
+    }
+    const fbSql = `${baseSelect}
+      WHERE ${fbWhere.join(" AND ")}
+      ORDER BY ABS(CAST(c.page_start AS INTEGER) - ?) ASC, c.chunk_index ASC
+      LIMIT ?`;
+    const fbRes = await db
+      .prepare(fbSql)
+      .bind(...fbBinds, page, limit)
+      .all<DbChunkRow>();
+    results = fbRes.results ?? [];
+    return { rows: results, hasMore: false };
+  }
+
+  const hasMore = results.length > limit;
+  return { rows: results.slice(0, limit), hasMore };
 }
 
 async function fetchChunksByIds(db: D1Database, ids: string[]): Promise<Map<string, DbChunkRow>> {
@@ -177,6 +269,9 @@ export async function hybridRetrieve(
   env: Env,
   options: {
     bookId?: string;
+    vol?: number | null;
+    page?: number | null;
+    topicQuery?: string;
     topK?: number;
     offset?: number;
     includeNeighbors?: boolean;
@@ -186,20 +281,73 @@ export async function hybridRetrieve(
   const topK = options.topK ?? 10;
   const offset = Math.max(0, options.offset ?? 0);
   const poolLimit = Math.min(150, offset + topK + 20);
+  const effectiveText = (options.topicQuery ?? query).trim();
+  const hasCitationFilter =
+    Boolean(options.bookId && !effectiveText) ||
+    (options.vol !== null && options.vol !== undefined) ||
+    (options.page !== null && options.page !== undefined);
 
-  const exactTerms = containsArabic(query)
-    ? [query, ...expansion.arabic_exact]
+  // Pure metadata lookup (e.g. "Majmu al-Fatawa vol 3 page 45" or vol+page without extra keywords)
+  if (hasCitationFilter && (!effectiveText || options.page !== null && options.page !== undefined)) {
+    const direct = await lookupCitationRows(db, {
+      bookId: options.bookId,
+      vol: options.vol,
+      page: options.page,
+      limit: topK,
+      offset,
+    });
+    if (direct.rows.length > 0 || !effectiveText) {
+      const neighbors = options.includeNeighbors
+        ? await fetchAdjacentContext(db, direct.rows)
+        : new Map<string, { prev?: string; next?: string }>();
+      const sources: ChunkSource[] = direct.rows.map((row, idx) => {
+        const adj = neighbors.get(row.id);
+        return {
+          ref: offset + idx + 1,
+          id: row.id,
+          book_id: row.book_id,
+          title_ar: row.title_ar,
+          title_en: row.title_en,
+          edition_info: row.edition_info ?? "",
+          chunk_index: row.chunk_index,
+          vol_start: row.vol_start,
+          page_start: row.page_start,
+          vol_end: row.vol_end,
+          page_end: row.page_end,
+          breadcrumb: row.breadcrumb ?? "",
+          text_original: row.text_original,
+          prev_text: adj?.prev,
+          next_text: adj?.next,
+          score: 1,
+          match_type: "keyword",
+        };
+      });
+      return {
+        sources,
+        hasMore: direct.hasMore,
+        nextOffset: offset + sources.length,
+        exactKeywordCount: sources.length,
+        broadKeywordCount: 0,
+        semanticCount: 0,
+      };
+    }
+  }
+
+  const exactTerms = containsArabic(effectiveText)
+    ? [effectiveText, ...expansion.arabic_exact]
     : expansion.arabic_exact;
   const broadTerms = expansion.arabic_broad;
 
   const vectorPromise =
-    options.mode === "fts" || !env.QDRANT_URL
+    options.mode === "fts" || !env.QDRANT_URL || !effectiveText
       ? Promise.resolve(null)
-      : embedQuery(query, env);
+      : embedQuery(effectiveText, env);
 
   const [exactHits, broadHits, queryVector] = await Promise.all([
-    searchFts(db, exactTerms, options.bookId, poolLimit),
-    broadTerms.length > 0 ? searchFts(db, broadTerms, options.bookId, Math.min(80, poolLimit)) : Promise.resolve([]),
+    searchFts(db, exactTerms, options.bookId, poolLimit, options.vol),
+    broadTerms.length > 0
+      ? searchFts(db, broadTerms, options.bookId, Math.min(80, poolLimit), options.vol)
+      : Promise.resolve([]),
     vectorPromise,
   ]);
 

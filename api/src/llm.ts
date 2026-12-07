@@ -275,16 +275,19 @@ async function streamFromGemini(
   return true;
 }
 
+export type LlmProviderChoice = "auto" | "groq" | "groq-fast" | "gemini";
+
 export async function streamGroundedResearch(params: {
   query: string;
   sources: ChunkSource[];
   exactKeywordCount: number;
   expansion: QueryExpansion;
   depth?: "fast" | "deep";
+  provider?: LlmProviderChoice;
   env: Env;
   onDelta: (token: string) => Promise<void>;
 }): Promise<{ modelUsed: string; fullText: string }> {
-  const { query, sources, exactKeywordCount, expansion, depth, env, onDelta } = params;
+  const { query, sources, exactKeywordCount, expansion, depth, provider = "auto", env, onDelta } = params;
   const useDeep = depth === "deep" || (depth !== "fast" && expansion.complexity === "comparative");
   const includeNeighbors = useDeep || sources.length <= 8;
   const systemPrompt = buildResearchSystemPrompt(exactKeywordCount, expansion);
@@ -297,8 +300,20 @@ export async function streamGroundedResearch(params: {
     await onDelta(chunk);
   };
 
-  // Route simple/fast queries to Groq or Gemini 3.1 Flash-Lite; deep/comparative queries to Gemini 3.6 Flash
-  const preferGemini = useDeep && Boolean(env.GEMINI_API_KEY);
+  if (provider === "groq-fast" && env.GROQ_API_KEY) {
+    const fastGroq = env.GROQ_FAST_MODEL || "qwen/qwen3.8-27b";
+    const ok = await streamFromGroq(systemPrompt, userPrompt, fastGroq, env.GROQ_API_KEY, emit);
+    if (ok && fullText.trim().length > 0) return { modelUsed: fastGroq, fullText };
+  }
+
+  if (provider === "groq" && env.GROQ_API_KEY) {
+    const model = env.GROQ_REASON_MODEL || "openai/gpt-oss-120b";
+    const ok = await streamFromGroq(systemPrompt, userPrompt, model, env.GROQ_API_KEY, emit);
+    if (ok && fullText.trim().length > 0) return { modelUsed: model, fullText };
+  }
+
+  const preferGemini =
+    provider === "gemini" || (provider === "auto" && useDeep && Boolean(env.GEMINI_API_KEY));
 
   if (preferGemini && env.GEMINI_API_KEY) {
     const compModel = env.GEMINI_MODEL || "gemini-3.6-flash";

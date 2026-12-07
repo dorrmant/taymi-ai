@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS chunks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_chunks_book_idx ON chunks(book_id, chunk_index);
+CREATE INDEX IF NOT EXISTS idx_chunks_book_vol ON chunks(book_id, vol_start);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     id UNINDEXED,

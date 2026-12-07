@@ -1,4 +1,10 @@
-import { expandQueryToArabic, streamGroundedResearch, translatePassage } from "./llm";
+import { parseCitationQuery } from "./citations";
+import {
+  expandQueryToArabic,
+  LlmProviderChoice,
+  streamGroundedResearch,
+  translatePassage,
+} from "./llm";
 import {
   checkAndIncrementRateLimit,
   getCachedAnswer,
@@ -7,6 +13,14 @@ import {
 } from "./ratelimit";
 import { hybridRetrieve } from "./retrieval";
 import { BookRow, Env } from "./types";
+
+let cachedBooksList: BookRow[] | null = null;
+async function getBooksCached(db: D1Database): Promise<BookRow[]> {
+  if (cachedBooksList && cachedBooksList.length > 0) return cachedBooksList;
+  const res = await db.prepare("SELECT * FROM books ORDER BY word_count DESC").all<BookRow>();
+  cachedBooksList = res.results ?? [];
+  return cachedBooksList;
+}
 
 function corsHeaders(env: Env): Record<string, string> {
   return {
@@ -64,20 +78,39 @@ export default {
       return jsonResp({ books: res.results ?? [] }, env);
     }
 
-    // 3. Instant Search Mode (0 LLM generation cost — paginated unlimited search)
+    // 3. Instant Search Mode (0 LLM generation cost — paginated unlimited search + Book/Vol/Page jump)
     if (path === "/api/search" && request.method === "GET") {
       const q = (url.searchParams.get("q") ?? "").trim();
       const bookId = (url.searchParams.get("book_id") ?? "").trim() || undefined;
+      const volRaw = url.searchParams.get("vol");
+      const pageRaw = url.searchParams.get("page");
+      const explicitVol = volRaw && /^\d+$/.test(volRaw.trim()) ? Number(volRaw.trim()) : null;
+      const explicitPage = pageRaw && /^\d+$/.test(pageRaw.trim()) ? Number(pageRaw.trim()) : null;
       const mode = url.searchParams.get("mode") === "fts" ? "fts" : "hybrid";
       const limit = Math.min(25, Math.max(1, Number(url.searchParams.get("limit") ?? "10")));
       const offset = Math.min(125, Math.max(0, Number(url.searchParams.get("offset") ?? "0")));
 
-      if (!q) return jsonResp({ error: "Missing query parameter `q`" }, env, 400);
+      if (!q && !bookId && !explicitVol && !explicitPage) {
+        return jsonResp({ error: "Provide a search query or Book / Volume / Page filter" }, env, 400);
+      }
       if (q.length > 500) return jsonResp({ error: "Query must be 500 characters or fewer" }, env, 400);
 
-      const expansion = await expandQueryToArabic(q, env);
+      const books = await getBooksCached(env.DB);
+      const parsed = parseCitationQuery(q, books, bookId, explicitVol, explicitPage);
+      const isDirectCitation =
+        (parsed.vol !== null || parsed.page !== null || Boolean(parsed.bookId)) &&
+        !parsed.remainingQuery;
+
+      const expansion =
+        isDirectCitation || !parsed.remainingQuery
+          ? { arabic_exact: [], arabic_broad: [], complexity: "simple" as const }
+          : await expandQueryToArabic(parsed.remainingQuery, env);
+
       const retrieval = await hybridRetrieve(env.DB, q, expansion, env, {
-        bookId,
+        bookId: parsed.bookId,
+        vol: parsed.vol,
+        page: parsed.page,
+        topicQuery: parsed.remainingQuery,
         topK: limit,
         offset,
         mode,
@@ -88,6 +121,12 @@ export default {
         {
           query: q,
           expansion,
+          resolvedFilter: {
+            bookId: parsed.bookId ?? null,
+            bookTitle: parsed.matchedBookTitle ?? null,
+            vol: parsed.vol,
+            page: parsed.page,
+          },
           hasMore: retrieval.hasMore,
           nextOffset: retrieval.nextOffset,
           exactKeywordCount: retrieval.exactKeywordCount,
@@ -164,15 +203,42 @@ export default {
       const body = (await request.json().catch(() => ({}))) as {
         query?: string;
         book_id?: string;
+        vol?: number | null;
+        page?: number | null;
         depth?: "fast" | "deep";
+        provider?: LlmProviderChoice;
       };
-      const query = (body.query ?? "").trim();
-      const bookId = (body.book_id ?? "").trim() || undefined;
+      const rawQuery = (body.query ?? "").trim();
+      const explicitBookId = (body.book_id ?? "").trim() || undefined;
+      const explicitVol =
+        typeof body.vol === "number" && body.vol > 0 ? Math.floor(body.vol) : null;
+      const explicitPage =
+        typeof body.page === "number" && body.page > 0 ? Math.floor(body.page) : null;
       const depth = body.depth === "deep" ? "deep" : body.depth === "fast" ? "fast" : undefined;
-      if (!query) return jsonResp({ error: "Missing `query`" }, env, 400);
-      if (query.length > 500) return jsonResp({ error: "Query must be 500 characters or fewer" }, env, 400);
+      const provider: LlmProviderChoice =
+        body.provider === "groq" ||
+        body.provider === "groq-fast" ||
+        body.provider === "gemini"
+          ? body.provider
+          : "auto";
 
-      const cacheKey = await sha256Hex(`v2::${depth ?? "auto"}::${query.toLowerCase()}::${bookId ?? "ALL"}`);
+      if (!rawQuery && !explicitBookId && !explicitVol && !explicitPage) {
+        return jsonResp({ error: "Missing `query` or Book / Volume / Page filter" }, env, 400);
+      }
+      if (rawQuery.length > 500) {
+        return jsonResp({ error: "Query must be 500 characters or fewer" }, env, 400);
+      }
+      const query =
+        rawQuery ||
+        `Summarize and explain the passage${explicitVol ? ` in Volume ${explicitVol}` : ""}${
+          explicitPage ? `, Page ${explicitPage}` : ""
+        }.`;
+
+      const cacheKey = await sha256Hex(
+        `v3::${provider}::${depth ?? "auto"}::${query.toLowerCase()}::${explicitBookId ?? "ALL"}::v${
+          explicitVol ?? ""
+        }::p${explicitPage ?? ""}`
+      );
       const cached = await getCachedAnswer(env.DB, cacheKey);
       if (cached) {
         const encoder = new TextEncoder();
@@ -220,13 +286,43 @@ export default {
       ctx.waitUntil(
         (async () => {
           try {
-            await send("status", { step: "expanding", message: "Expanding query into Classical Arabic…" });
-            const expansion = await expandQueryToArabic(query, env);
+            const books = await getBooksCached(env.DB);
+            const parsed = parseCitationQuery(
+              rawQuery,
+              books,
+              explicitBookId,
+              explicitVol,
+              explicitPage
+            );
+            const hasCitation =
+              parsed.vol !== null || parsed.page !== null || Boolean(parsed.bookId);
+
+            await send("status", {
+              step: "expanding",
+              message:
+                hasCitation && !parsed.remainingQuery
+                  ? `Locating ${parsed.matchedBookTitle || "citation"}${
+                      parsed.vol ? ` Vol. ${parsed.vol}` : ""
+                    }${parsed.page ? `, p. ${parsed.page}` : ""}…`
+                  : "Expanding query into Classical Arabic…",
+            });
+
+            const expansion =
+              hasCitation && !parsed.remainingQuery
+                ? { arabic_exact: [], arabic_broad: [], complexity: "simple" as const }
+                : await expandQueryToArabic(parsed.remainingQuery || query, env);
+
             await send("status", { step: "searching", message: "Scanning 124 books…" });
 
-            const topK = depth === "deep" || (depth !== "fast" && expansion.complexity === "comparative") ? 12 : 8;
+            const topK =
+              depth === "deep" || (depth !== "fast" && expansion.complexity === "comparative")
+                ? 12
+                : 8;
             const retrieval = await hybridRetrieve(env.DB, query, expansion, env, {
-              bookId,
+              bookId: parsed.bookId,
+              vol: parsed.vol,
+              page: parsed.page,
+              topicQuery: parsed.remainingQuery,
               topK,
               includeNeighbors: true,
             });
@@ -234,6 +330,12 @@ export default {
             await send("sources", {
               sources: retrieval.sources,
               expansion,
+              resolvedFilter: {
+                bookId: parsed.bookId ?? null,
+                bookTitle: parsed.matchedBookTitle ?? null,
+                vol: parsed.vol,
+                page: parsed.page,
+              },
               hasMore: retrieval.hasMore,
               nextOffset: retrieval.nextOffset,
               exactKeywordCount: retrieval.exactKeywordCount,
@@ -251,6 +353,7 @@ export default {
               exactKeywordCount: retrieval.exactKeywordCount,
               expansion,
               depth,
+              provider,
               env,
               onDelta: async (delta) => {
                 await send("delta", { text: delta });
