@@ -133,26 +133,32 @@ function countConceptCoverage(normText: string, concepts: string[][]): number {
   let matched = 0;
 
   for (const group of concepts) {
-    let hit = false;
+    let bestGroupWeight = 0;
     for (const term of group) {
       const nt = normalizeArabic(term);
       if (!nt) continue;
       if (nt.includes(" ")) {
         if (normText.includes(nt)) {
-          hit = true;
+          bestGroupWeight = 1;
           break;
         }
       } else {
         const variants = expandArabicTokenClitics(nt);
         if (variants.some((v) => wordSet.has(v))) {
-          hit = true;
-          break;
+          // Bare "علي" collides with preposition "على" after alif-maqsura normalization;
+          // give full credit if unambiguous ("عليا", "ابن ابي طالب", etc.) or "طالب" is also present.
+          if (nt === "علي" && !wordSet.has("عليا") && !wordSet.has("طالب")) {
+            bestGroupWeight = Math.max(bestGroupWeight, 0.35);
+          } else {
+            bestGroupWeight = 1;
+            break;
+          }
         }
       }
     }
-    if (hit) matched += 1;
+    matched += bestGroupWeight;
   }
-  return matched;
+  return Number(matched.toFixed(2));
 }
 
 async function lookupCitationRows(

@@ -35,7 +35,7 @@ const ARABIC_STOPWORDS = new Set([
 const EXPANSION_SYSTEM_PROMPT = `You are a Classical Arabic search query expander for Ibn Taymiyya's works (d. 728 AH / 1328 CE).
 Decompose any query into independent Classical Arabic FTS5 concept groups so every key person, sect, place, and legal/theological verb MUST co-occur.
 Output ONLY valid JSON with:
-- "concepts": array of 1-4 independent concept groups (string[][]). Each inner array holds 2-6 single-word Arabic morphological forms/synonyms for ONE concept (include Classical Arabic equivalents, e.g. "music" -> ["السماع", "المعازف", "الغناء", "اللهو"]; include active/passive verb roots and masdars; NEVER omit any named person, sect, or historical group; NEVER include "ابن تيمية", "شيخ الإسلام", or "فتوى"; NEVER merge two distinct concepts into one inner array).
+- "concepts": array of 1-4 independent concept groups (string[][]). Each inner array holds 2-6 Classical Arabic forms/synonyms for ONE concept (include Classical equivalents, e.g. "music" -> ["السماع", "المعازف", "الغناء", "اللهو"]; for "Ali" include ["علي بن أبي طالب", "عليا", "علي", "أبو تراب"]; include active/passive verb roots and masdars; NEVER omit any named person, sect, place, or action verb like "ordered" ["أمر", "أمره"]; NEVER include "ابن تيمية", "شيخ الإسلام", or "فتوى"; NEVER merge two distinct concepts into one inner array).
   Examples:
   * "Ibn Taymiyya ruling on intention in prayer" -> [["النية", "نية", "ينوي", "القصد"], ["الصلاة", "صلاة", "المصلي"]]
   * "fighting the Mongols fatwa" -> [["التتار", "تتار", "المغول"], ["قتال", "يقاتل", "جهاد", "قتالهم"]]
