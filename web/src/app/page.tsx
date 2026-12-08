@@ -258,7 +258,7 @@ export default function HomePage() {
           hasMore?: boolean;
           nextOffset?: number;
           exactKeywordCount?: number;
-          expansion?: { arabic_exact?: string[]; arabic_broad?: string[] };
+          expansion?: { arabic_exact?: string[]; arabic_broad?: string[]; concepts?: string[][] };
           error?: string;
         };
         if (!resp.ok) throw new Error(data.error || "Search failed");
@@ -271,7 +271,7 @@ export default function HomePage() {
         setHighlightTerms([
           q,
           ...(data.expansion?.arabic_exact ?? []),
-          ...(data.expansion?.arabic_broad ?? []),
+          ...(data.expansion?.concepts?.flat() ?? []),
         ]);
         return;
       }
@@ -324,7 +324,9 @@ export default function HomePage() {
             setStatusMessage(String(payload.message ?? ""));
           } else if (eventName === "sources") {
             const srcs = (payload.sources as SourceCitation[]) ?? [];
-            const exp = payload.expansion as { arabic_exact?: string[]; arabic_broad?: string[] } | undefined;
+            const exp = payload.expansion as
+              | { arabic_exact?: string[]; arabic_broad?: string[]; concepts?: string[][] }
+              | undefined;
             setSources(srcs);
             if (payload.resolvedFilter) {
               setResolvedFilter(payload.resolvedFilter as ResolvedFilter);
@@ -335,7 +337,7 @@ export default function HomePage() {
             setHighlightTerms([
               q,
               ...(exp?.arabic_exact ?? []),
-              ...(exp?.arabic_broad ?? []),
+              ...(exp?.concepts?.flat() ?? []),
             ]);
             if (typeof payload.exactKeywordCount === "number") {
               setExactHits(payload.exactKeywordCount);
@@ -588,6 +590,25 @@ export default function HomePage() {
               {sample}
             </button>
           ))}
+        </div>
+
+        <div className="font-mono-tech mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-500">
+          <span className="text-amber-300/80 uppercase">PRECISE QUERY FORM:</span>
+          <span>
+            <code className="text-slate-300">&quot;exact phrase&quot;</code> quote
+          </span>
+          <span>
+            <code className="text-slate-300">term1 AND term2</code> both in chunk
+          </span>
+          <span>
+            <code className="text-slate-300">term1 NEAR term2</code> nearby
+          </span>
+          <span>
+            <code className="text-slate-300">-term</code> exclude
+          </span>
+          <span>
+            <code className="text-slate-300">Book vol X p Y</code> jump to page
+          </span>
         </div>
 
         {history.length > 0 && (

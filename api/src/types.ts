@@ -52,5 +52,8 @@ export interface ChunkSource {
 export interface QueryExpansion {
   arabic_exact: string[];
   arabic_broad: string[];
+  concepts?: string[][];
+  exact_phrases?: string[];
+  exclude_terms?: string[];
   complexity: "simple" | "comparative";
 }

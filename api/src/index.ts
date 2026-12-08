@@ -235,7 +235,7 @@ export default {
         }.`;
 
       const cacheKey = await sha256Hex(
-        `v3::${provider}::${depth ?? "auto"}::${query.toLowerCase()}::${explicitBookId ?? "ALL"}::v${
+        `v4::${provider}::${depth ?? "auto"}::${query.toLowerCase()}::${explicitBookId ?? "ALL"}::v${
           explicitVol ?? ""
         }::p${explicitPage ?? ""}`
       );

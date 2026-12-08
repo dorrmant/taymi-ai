@@ -1,31 +1,186 @@
-import { containsArabic } from "./arabic";
+import {
+  containsArabic,
+  isAuthorNoiseTerm,
+  normalizeArabic,
+  parsePowerQueryOperators,
+} from "./arabic";
 import { ChunkSource, Env, QueryExpansion } from "./types";
 
+const ARABIC_STOPWORDS = new Set([
+  "ما",
+  "هل",
+  "من",
+  "في",
+  "عن",
+  "الي",
+  "علي",
+  "حكم",
+  "قول",
+  "راي",
+  "موقف",
+  "عند",
+  "بين",
+  "كيف",
+  "لماذا",
+  "متي",
+  "اين",
+  "ان",
+  "او",
+  "و",
+  "ثم",
+  "لقد",
+  "كان",
+]);
+
 const EXPANSION_SYSTEM_PROMPT = `You are a Classical Arabic search query expander for Ibn Taymiyya's works (d. 728 AH / 1328 CE).
-Given a user query in English or Arabic, output ONLY valid JSON with:
-- "arabic_exact": array of 2-6 exact Classical Arabic single words or short terms as Ibn Taymiyya himself would write (NEVER include "Ibn Taymiyya" or "fatwa"). Examples:
-  * "Bengalis" -> ["البنغال", "بنغالة"]
-  * "Mongols" -> ["التتار", "المغول", "الياسق", "قتال التتار"]
-  * "intention in prayer" -> ["النية", "القصد"]
-- "arabic_broad": array of 2-5 broader classical Arabic single terms/concepts if exact matches might not exist (e.g. for "Bengalis": ["الهند", "السند", "المشرق"]; for "Mongols": ["جنكيز", "قازان", "الشام"]).
+Decompose any query into independent Classical Arabic FTS5 concept groups so every key person, sect, place, and legal/theological verb MUST co-occur.
+Output ONLY valid JSON with:
+- "concepts": array of 1-4 independent concept groups (string[][]). Each inner array holds 2-6 single-word Arabic morphological forms/synonyms for ONE concept (include Classical Arabic equivalents, e.g. "music" -> ["السماع", "المعازف", "الغناء", "اللهو"]; include active/passive verb roots and masdars; NEVER omit any named person, sect, or historical group; NEVER include "ابن تيمية", "شيخ الإسلام", or "فتوى"; NEVER merge two distinct concepts into one inner array).
+  Examples:
+  * "Ibn Taymiyya ruling on intention in prayer" -> [["النية", "نية", "ينوي", "القصد"], ["الصلاة", "صلاة", "المصلي"]]
+  * "fighting the Mongols fatwa" -> [["التتار", "تتار", "المغول"], ["قتال", "يقاتل", "جهاد", "قتالهم"]]
+- "arabic_exact": flat array of 4-6 most important Arabic terms across the concepts.
+- "arabic_broad": array of 2-4 related thematic single Arabic words.
 - "complexity": "comparative" if the question asks to compare books, trace arguments, list all positions, or distinguish views; otherwise "simple".`;
 
+function sanitizeConceptGroups(rawConcepts: unknown): string[][] {
+  if (!Array.isArray(rawConcepts)) return [];
+  const cleaned: string[][] = [];
+
+  for (const group of rawConcepts) {
+    if (!Array.isArray(group)) continue;
+    const seen = new Set<string>();
+    const items: string[] = [];
+    for (const term of group) {
+      if (typeof term !== "string") continue;
+      const trimmed = term.trim();
+      const norm = normalizeArabic(trimmed);
+      if (!norm || norm.length < 2 || isAuthorNoiseTerm(norm) || seen.has(norm)) continue;
+      seen.add(norm);
+      items.push(trimmed);
+      if (items.length >= 6) break;
+    }
+    if (items.length > 0) {
+      cleaned.push(items);
+    }
+    if (cleaned.length >= 4) break;
+  }
+
+  return cleaned;
+}
+
+function finalizeExpansion(
+  parsed: Partial<QueryExpansion>,
+  query: string,
+  complexityFallback: "simple" | "comparative"
+): QueryExpansion {
+  const power = parsePowerQueryOperators(query);
+  let concepts = sanitizeConceptGroups(parsed.concepts);
+
+  const exactList = Array.isArray(parsed.arabic_exact)
+    ? parsed.arabic_exact.filter((t) => typeof t === "string" && !isAuthorNoiseTerm(t))
+    : [];
+  const broadList = Array.isArray(parsed.arabic_broad)
+    ? parsed.arabic_broad.filter((t) => typeof t === "string" && !isAuthorNoiseTerm(t))
+    : [];
+
+  // Fallback: if LLM failed to emit concepts, build concepts from exact Arabic words
+  if (concepts.length === 0 && exactList.length > 0) {
+    concepts = exactList.slice(0, 3).map((t) => [t]);
+  }
+
+  // Merge user-explicit Arabic +required or quoted phrases as strict concept groups
+  if (power.hasPowerSyntax) {
+    const explicitArTerms = [...power.phrases, ...power.required].filter((t) => containsArabic(t));
+    for (const term of explicitArTerms) {
+      const norm = normalizeArabic(term);
+      const alreadyPresent = concepts.some((g) => g.some((x) => normalizeArabic(x) === norm));
+      if (norm && !alreadyPresent && !isAuthorNoiseTerm(norm) && concepts.length < 5) {
+        concepts.push([term]);
+      }
+    }
+  }
+
+  const flatExact = Array.from(
+    new Set([
+      ...power.phrases,
+      ...power.required.filter((t) => containsArabic(t)),
+      ...concepts.flat(),
+      ...exactList,
+    ])
+  ).slice(0, 12);
+
+  return {
+    arabic_exact: flatExact,
+    arabic_broad: Array.from(new Set(broadList)).slice(0, 6),
+    concepts,
+    exact_phrases: power.phrases.filter((p) => containsArabic(p)),
+    exclude_terms: power.excluded.filter((e) => containsArabic(e)),
+    complexity: parsed.complexity === "comparative" ? "comparative" : complexityFallback,
+  };
+}
+
 export async function expandQueryToArabic(query: string, env: Env): Promise<QueryExpansion> {
+  const power = parsePowerQueryOperators(query);
+  const complexityFallback: "simple" | "comparative" =
+    /compar|across|differ|all books|trace|refut|opponent/i.test(query) ? "comparative" : "simple";
+
+  // Direct pure Arabic power queries (quoted phrases, AND, NEAR, -exclude) bypass LLM distortion completely
+  if (power.isPureArabicPower) {
+    const concepts: string[][] = [];
+    for (const t of [...power.phrases, ...power.required]) {
+      if (!isAuthorNoiseTerm(t)) concepts.push([t]);
+    }
+    const remWords = normalizeArabic(power.plainQuery)
+      .split(" ")
+      .filter((w) => w.length >= 2 && !ARABIC_STOPWORDS.has(w) && !isAuthorNoiseTerm(w));
+    if (concepts.length === 0 && remWords.length > 0) {
+      for (const w of remWords.slice(0, 4)) concepts.push([w]);
+    }
+    return {
+      arabic_exact: Array.from(new Set([...power.phrases, ...power.required, ...concepts.flat()])),
+      arabic_broad: [],
+      concepts: concepts.slice(0, 4),
+      exact_phrases: power.phrases,
+      exclude_terms: power.excluded,
+      complexity: complexityFallback,
+    };
+  }
+
+  const trimmedWords = query.trim().split(/\s+/).length;
+  // Short plain Arabic queries split directly into concept groups without LLM latency
+  if (containsArabic(query) && !power.hasPowerSyntax && trimmedWords <= 6 && complexityFallback === "simple") {
+    const words = query
+      .trim()
+      .split(/\s+/)
+      .filter((w) => {
+        const nw = normalizeArabic(w);
+        return nw.length >= 2 && !ARABIC_STOPWORDS.has(nw) && !isAuthorNoiseTerm(nw);
+      });
+    const concepts = words.slice(0, 4).map((w) => [w]);
+    return {
+      arabic_exact: words.length > 0 ? words : [query],
+      arabic_broad: [],
+      concepts,
+      exact_phrases: [],
+      exclude_terms: [],
+      complexity: "simple",
+    };
+  }
+
   const fallback: QueryExpansion = {
     arabic_exact: containsArabic(query) ? [query] : [],
     arabic_broad: [],
-    complexity: /compar|across|differ|all books|trace|refut|opponent/i.test(query)
-      ? "comparative"
-      : "simple",
+    concepts: [],
+    exact_phrases: power.phrases.filter((p) => containsArabic(p)),
+    exclude_terms: power.excluded.filter((e) => containsArabic(e)),
+    complexity: complexityFallback,
   };
 
-  const trimmedWords = query.trim().split(/\s+/).length;
-  // Short Arabic queries don't need an extra LLM roundtrip before FTS5 search
-  if (containsArabic(query) && trimmedWords <= 5 && fallback.complexity === "simple") {
-    return fallback;
-  }
+  const expanderInput = power.plainQuery || query;
 
   if (env.GROQ_API_KEY) {
+    const expanderModel = env.GROQ_REASON_MODEL || env.GROQ_FAST_MODEL || "openai/gpt-oss-120b";
     try {
       const resp = await fetch("https://api.groq.com/openai/v1/chat/completions", {
         method: "POST",
@@ -34,13 +189,14 @@ export async function expandQueryToArabic(query: string, env: Env): Promise<Quer
           Authorization: `Bearer ${env.GROQ_API_KEY}`,
         },
         body: JSON.stringify({
-          model: env.GROQ_FAST_MODEL || "qwen/qwen3.8-27b",
+          model: expanderModel,
+          ...(expanderModel.includes("gpt-oss") ? { reasoning_effort: "low" } : {}),
           temperature: 0,
-          max_tokens: 450,
+          max_tokens: 520,
           response_format: { type: "json_object" },
           messages: [
             { role: "system", content: EXPANSION_SYSTEM_PROMPT },
-            { role: "user", content: query },
+            { role: "user", content: expanderInput },
           ],
         }),
       });
@@ -51,11 +207,7 @@ export async function expandQueryToArabic(query: string, env: Env): Promise<Quer
         const raw = data.choices?.[0]?.message?.content;
         if (raw) {
           const parsed = JSON.parse(raw) as Partial<QueryExpansion>;
-          return {
-            arabic_exact: Array.isArray(parsed.arabic_exact) ? parsed.arabic_exact : fallback.arabic_exact,
-            arabic_broad: Array.isArray(parsed.arabic_broad) ? parsed.arabic_broad : [],
-            complexity: parsed.complexity === "comparative" ? "comparative" : fallback.complexity,
-          };
+          return finalizeExpansion(parsed, query, complexityFallback);
         }
       }
     } catch {
@@ -74,7 +226,7 @@ export async function expandQueryToArabic(query: string, env: Env): Promise<Quer
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: EXPANSION_SYSTEM_PROMPT }] },
-          contents: [{ role: "user", parts: [{ text: query }] }],
+          contents: [{ role: "user", parts: [{ text: expanderInput }] }],
           generationConfig: {
             temperature: 0,
             maxOutputTokens: 512,
@@ -89,11 +241,7 @@ export async function expandQueryToArabic(query: string, env: Env): Promise<Quer
         const raw = data.candidates?.[0]?.content?.parts?.[0]?.text;
         if (raw) {
           const parsed = JSON.parse(raw) as Partial<QueryExpansion>;
-          return {
-            arabic_exact: Array.isArray(parsed.arabic_exact) ? parsed.arabic_exact : fallback.arabic_exact,
-            arabic_broad: Array.isArray(parsed.arabic_broad) ? parsed.arabic_broad : [],
-            complexity: parsed.complexity === "comparative" ? "comparative" : fallback.complexity,
-          };
+          return finalizeExpansion(parsed, query, complexityFallback);
         }
       }
     } catch {
@@ -113,15 +261,18 @@ You DO NOT imitate Ibn Taymiyya. You research his works objectively and strictly
 
 STRICT GROUNDING & ATTRIBUTION RULES:
 1. ZERO FABRICATION: Every claim about what Ibn Taymiyya wrote MUST cite a passage using [1], [2], etc. NEVER invent a book title, volume, page number, or quote from memory.
-2. ATTRIBUTION CHECK: Ibn Taymiyya frequently quotes opponents (Mu'tazila, Ash'aris, philosophers, etc.) before refuting them. Check PREV_CONTEXT and NEXT_CONTEXT carefully and explicitly state whether a passage reflects:
+2. VERBATIM PRECISION & NO SELF-CONTRADICTION:
+   - When answering historical, hadith, or legal questions ("did X happen?", "did X order Y?"), quote the exact Arabic wording alongside a faithful English translation from the retrieved text.
+   - If different passages address distinct sub-claims (for example, a specific Sahih Muslim report vs. broader historical claims or later Umayyad actions), explicitly separate WHICH exact claim each passage affirms, qualifies, or rejects — never flatten distinct statements into a contradiction.
+3. ATTRIBUTION CHECK: Ibn Taymiyya frequently quotes opponents (Mu'tazila, Ash'aris, Rafida, Khawarij, philosophers, etc.) before refuting them. Check PREV_CONTEXT and NEXT_CONTEXT carefully and explicitly state whether a passage reflects:
    - **Adopted View** (Ibn Taymiyya's own position), or
    - **Reported / Refuted View** (an opponent or scholar he is quoting), or
    - **Unclear / Needs wider context**.
-3. NOTHING VOID & TRANSPARENT GAPS:
+4. NOTHING VOID & TRANSPARENT GAPS:
    - Exact Arabic keyword hits for [${expansion.arabic_exact.join("، ")}]: ${exactKeywordCount}.
    - If the retrieved passages do NOT directly address the user's specific subject (for example, exactKeywordCount is 0 for a modern or distant subject like Bengalis), begin under **### Direct Corpus Findings** by clearly stating that no direct mention was found in the indexed works. If broader related passages were retrieved (e.g. about India / al-Hind or distant lands), summarize ONLY what those passages actually say with [n] citations.
-   - Then add **### Contextual Note (Not a Direct Quote)** explaining the historical/geographical reason (e.g. Ibn Taymiyya lived 661–728 AH in Mamluk Damascus and Cairo, engaging Levantine, Egyptian, Hijazi, and Mongol/Ilkhanate affairs rather than distant regions), clearly separated from his quoted writings.
-4. OUTPUT STRUCTURE (answer in the user's language, English or Arabic, keeping key Arabic terms & accurate translations):
+   - Then add **### Contextual Note (Not a Direct Quote)** explaining the historical/geographical reason clearly separated from his quoted writings.
+5. OUTPUT STRUCTURE (answer in the user's language, English or Arabic, keeping key Arabic terms & accurate translations):
    - ### Direct Corpus Findings
    - ### Attribution & Argument Notes
    - ### Contextual Note (Not a Direct Quote)  *(include whenever corpus coverage is absent or historical context helps)*`;

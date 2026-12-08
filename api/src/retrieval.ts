@@ -1,4 +1,13 @@
-import { buildFtsMatchQuery, containsArabic } from "./arabic";
+import {
+  buildConceptAndQuery,
+  buildExactPhraseQuery,
+  buildFtsMatchQuery,
+  buildNearProximityQuery,
+  containsArabic,
+  expandArabicTokenClitics,
+  normalizeArabic,
+  parsePowerQueryOperators,
+} from "./arabic";
 import { ChunkSource, Env, QueryExpansion } from "./types";
 
 interface DbChunkRow {
@@ -68,14 +77,13 @@ export async function searchQdrant(
     .filter((h) => Boolean(h.id));
 }
 
-export async function searchFts(
+async function runRawFtsQuery(
   db: D1Database,
-  terms: string[],
+  matchExpr: string,
   bookId?: string,
   limit = 20,
   vol?: number | null
 ): Promise<Array<{ id: string; rank: number }>> {
-  const matchExpr = buildFtsMatchQuery(terms);
   if (!matchExpr) return [];
 
   const needsChunkJoin = vol !== null && vol !== undefined;
@@ -107,6 +115,44 @@ export async function searchFts(
   } catch {
     return [];
   }
+}
+
+export async function searchFts(
+  db: D1Database,
+  terms: string[],
+  bookId?: string,
+  limit = 20,
+  vol?: number | null
+): Promise<Array<{ id: string; rank: number }>> {
+  return runRawFtsQuery(db, buildFtsMatchQuery(terms), bookId, limit, vol);
+}
+
+function countConceptCoverage(normText: string, concepts: string[][]): number {
+  if (!normText || concepts.length === 0) return 0;
+  const wordSet = new Set(normText.split(" "));
+  let matched = 0;
+
+  for (const group of concepts) {
+    let hit = false;
+    for (const term of group) {
+      const nt = normalizeArabic(term);
+      if (!nt) continue;
+      if (nt.includes(" ")) {
+        if (normText.includes(nt)) {
+          hit = true;
+          break;
+        }
+      } else {
+        const variants = expandArabicTokenClitics(nt);
+        if (variants.some((v) => wordSet.has(v))) {
+          hit = true;
+          break;
+        }
+      }
+    }
+    if (hit) matched += 1;
+  }
+  return matched;
 }
 
 async function lookupCitationRows(
@@ -333,29 +379,72 @@ export async function hybridRetrieve(
     }
   }
 
+  const concepts = expansion.concepts ?? [];
+  const exactPhrases = expansion.exact_phrases ?? [];
+  const excludeTerms = expansion.exclude_terms ?? [];
+  const power = parsePowerQueryOperators(effectiveText);
+
+  const phraseExpr = buildExactPhraseQuery(exactPhrases);
+  const conceptAndExpr = buildConceptAndQuery(concepts, excludeTerms);
+  const nearExpr = buildNearProximityQuery(concepts, 28, power.nearPairs);
+
+  // Pairwise co-occurrence fallback when 3+ concepts exist (recovers hits matching 2 of 3)
+  const pairExprs: string[] = [];
+  if (concepts.length >= 3) {
+    for (let i = 0; i < concepts.length; i++) {
+      for (let j = i + 1; j < concepts.length; j++) {
+        const expr = buildConceptAndQuery([concepts[i], concepts[j]], excludeTerms);
+        if (expr) pairExprs.push(expr);
+      }
+    }
+  }
+
   const exactTerms = containsArabic(effectiveText)
     ? [effectiveText, ...expansion.arabic_exact]
     : expansion.arabic_exact;
   const broadTerms = expansion.arabic_broad;
 
   const vectorPromise =
-    options.mode === "fts" || !env.QDRANT_URL || !effectiveText
+    options.mode === "fts" || !env.QDRANT_URL || !effectiveText || power.isPureArabicPower
       ? Promise.resolve(null)
-      : embedQuery(effectiveText, env);
+      : embedQuery(power.plainQuery || effectiveText, env);
 
-  const [exactHits, broadHits, queryVector] = await Promise.all([
-    searchFts(db, exactTerms, options.bookId, poolLimit, options.vol),
-    broadTerms.length > 0
-      ? searchFts(db, broadTerms, options.bookId, Math.min(80, poolLimit), options.vol)
-      : Promise.resolve([]),
-    vectorPromise,
-  ]);
+  const [phraseHits, nearHits, conceptAndHits, pairHitLists, broadHits, queryVector] =
+    await Promise.all([
+      phraseExpr
+        ? runRawFtsQuery(db, phraseExpr, options.bookId, poolLimit, options.vol)
+        : Promise.resolve([]),
+      nearExpr
+        ? runRawFtsQuery(db, nearExpr, options.bookId, poolLimit, options.vol)
+        : Promise.resolve([]),
+      conceptAndExpr
+        ? runRawFtsQuery(db, conceptAndExpr, options.bookId, poolLimit, options.vol)
+        : Promise.resolve([]),
+      pairExprs.length > 0
+        ? Promise.all(
+            pairExprs.slice(0, 3).map((pe) =>
+              runRawFtsQuery(db, pe, options.bookId, Math.min(40, poolLimit), options.vol)
+            )
+          )
+        : Promise.resolve([]),
+      concepts.length === 0 && broadTerms.length > 0
+        ? searchFts(db, broadTerms, options.bookId, Math.min(80, poolLimit), options.vol)
+        : Promise.resolve([]),
+      vectorPromise,
+    ]);
+
+  // Legacy OR fallback ONLY when precision concept tiers returned too few hits
+  const precisionTotal = phraseHits.length + nearHits.length + conceptAndHits.length;
+  const fallbackOrHits =
+    precisionTotal < 5 && exactTerms.length > 0
+      ? await searchFts(db, exactTerms, options.bookId, Math.min(50, poolLimit), options.vol)
+      : [];
 
   const semanticHits = queryVector
     ? await searchQdrant(queryVector, env, options.bookId, poolLimit)
     : [];
 
-  // Reciprocal Rank Fusion (RRF)
+  // Reciprocal Rank Fusion (RRF) weighted heavily toward proximity & full concept co-occurrence
   const rrfScores = new Map<string, number>();
   const hitTypes = new Map<string, Set<"keyword" | "semantic">>();
 
@@ -367,18 +456,42 @@ export async function hybridRetrieve(
     hitTypes.set(id, set);
   };
 
-  exactHits.forEach((h, i) => addScore(h.id, i, 1.35, "keyword"));
-  broadHits.forEach((h, i) => addScore(h.id, i, 0.8, "keyword"));
+  phraseHits.forEach((h, i) => addScore(h.id, i, 4.5, "keyword"));
+  nearHits.forEach((h, i) => addScore(h.id, i, 4.0, "keyword"));
+  conceptAndHits.forEach((h, i) => addScore(h.id, i, 3.2, "keyword"));
+  pairHitLists.forEach((list) => list.forEach((h, i) => addScore(h.id, i, 1.35, "keyword")));
+  fallbackOrHits.forEach((h, i) => addScore(h.id, i, concepts.length > 0 ? 0.5 : 1.35, "keyword"));
+  broadHits.forEach((h, i) => addScore(h.id, i, 0.7, "keyword"));
   semanticHits.forEach((h, i) => addScore(h.id, i, 1.0, "semantic"));
 
-  const allRanked = Array.from(rrfScores.entries())
+  const preRanked = Array.from(rrfScores.entries())
     .sort((a, b) => b[1] - a[1])
     .map(([id]) => id);
 
-  const hasMore = allRanked.length > offset + topK;
-  const rankedIds = allRanked.slice(offset, offset + topK);
+  // Fetch top candidate pool and rerank by verified concept coverage + exclusion checks
+  const candidatePoolSize = Math.min(80, Math.max(offset + topK + 20, 45));
+  const candidateIds = preRanked.slice(0, candidatePoolSize);
+  const chunkMap = await fetchChunksByIds(db, candidateIds);
 
-  const chunkMap = await fetchChunksByIds(db, rankedIds);
+  const normExcludes = excludeTerms.map((t) => normalizeArabic(t)).filter(Boolean);
+  const rerankedIds = candidateIds
+    .map((id) => {
+      const row = chunkMap.get(id);
+      const baseScore = rrfScores.get(id) ?? 0;
+      if (!row) return { id, score: baseScore, cov: 0 };
+      const normText = normalizeArabic(row.text_original);
+      if (normExcludes.some((ex) => normText.includes(ex))) {
+        return { id, score: -1, cov: 0 };
+      }
+      const cov = concepts.length >= 2 ? countConceptCoverage(normText, concepts) : 0;
+      return { id, score: baseScore * (1 + cov * 1.5), cov };
+    })
+    .filter((item) => item.score >= 0)
+    .sort((a, b) => (b.cov !== a.cov ? b.cov - a.cov : b.score - a.score))
+    .map((item) => item.id);
+
+  const hasMore = preRanked.length > offset + topK;
+  const rankedIds = rerankedIds.slice(offset, offset + topK);
   const orderedRows = rankedIds.map((id) => chunkMap.get(id)).filter((r): r is DbChunkRow => Boolean(r));
 
   const neighbors = options.includeNeighbors
@@ -415,12 +528,17 @@ export async function hybridRetrieve(
     };
   });
 
+  const exactKeywordCount =
+    concepts.length >= 2
+      ? conceptAndHits.length || nearHits.length
+      : phraseHits.length + conceptAndHits.length + fallbackOrHits.length;
+
   return {
     sources,
     hasMore,
     nextOffset: offset + sources.length,
-    exactKeywordCount: exactHits.length,
-    broadKeywordCount: broadHits.length,
+    exactKeywordCount,
+    broadKeywordCount: broadHits.length + pairHitLists.reduce((a, l) => a + l.length, 0),
     semanticCount: semanticHits.length,
   };
 }
