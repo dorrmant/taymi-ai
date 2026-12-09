@@ -1,9 +1,13 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Capacitor } from "@capacitor/core";
+import { Capacitor, registerPlugin } from "@capacitor/core";
 import { Directory, Filesystem } from "@capacitor/filesystem";
 import { Share } from "@capacitor/share";
+
+const PhotoSaver = registerPlugin<{
+  saveImage(options: { base64: string }): Promise<{ saved: boolean }>;
+}>("PhotoSaver");
 import {
   CARD_TEMPLATES,
   CardLanguageMode,
@@ -144,6 +148,34 @@ export function ImageExportModal({
     };
   }, [source, template, langMode, translation]);
 
+  async function shareNativeFile() {
+    if (!previewUrl || saving) return;
+    const safeSlug = source.book_id.split(".").pop() || "citation";
+    const filename = `taymi-${safeSlug}-v${source.vol_start}-p${source.page_start}-${template}-${langMode}.png`;
+    setSaving(true);
+    setSaveMsg(null);
+    try {
+      const written = await Filesystem.writeFile({
+        path: filename,
+        data: stripDataUrlPrefix(previewUrl),
+        directory: Directory.Cache,
+      });
+      await Share.share({
+        title: filename,
+        text: `${source.title_en} · Vol. ${source.vol_start}, p. ${source.page_start}`,
+        url: written.uri,
+        dialogTitle: "Share Citation Card",
+      });
+    } catch (err: unknown) {
+      if (err instanceof Error && (err.name === "AbortError" || /cancel/i.test(err.message))) {
+        return;
+      }
+      setSaveMsg("Could not open share sheet.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function saveOrDownloadPng() {
     if (!previewUrl || saving) return;
     const safeSlug = source.book_id.split(".").pop() || "citation";
@@ -153,21 +185,10 @@ export function ImageExportModal({
     setSaveMsg(null);
 
     try {
-      // 1. Native iOS / Capacitor app: write PNG into Cache and open iOS Share Sheet ("Save Image" -> Photos)
+      // 1. Native iOS / Capacitor app: save directly into Apple Photos / Gallery
       if (Capacitor.isNativePlatform()) {
-        const base64Data = stripDataUrlPrefix(previewUrl);
-        const written = await Filesystem.writeFile({
-          path: filename,
-          data: base64Data,
-          directory: Directory.Cache,
-        });
-        await Share.share({
-          title: filename,
-          text: `${source.title_en} · Vol. ${source.vol_start}, p. ${source.page_start}`,
-          url: written.uri,
-          dialogTitle: "Save or Share Citation Card",
-        });
-        setSaveMsg("Share sheet opened — tap 'Save Image' to save to Photos.");
+        await PhotoSaver.saveImage({ base64: stripDataUrlPrefix(previewUrl) });
+        setSaveMsg("Saved directly to Photos!");
         return;
       }
 
@@ -330,18 +351,32 @@ export function ImageExportModal({
                   ? "Updating preview…"
                   : "1080px book-plate PNG · source URL & timestamp"}
           </span>
-          <button
-            type="button"
-            onClick={saveOrDownloadPng}
-            disabled={!previewUrl || rendering || loadingTrans || saving}
-            className="font-mono-tech rounded-xl border border-amber-300/40 bg-gradient-to-r from-amber-400 via-amber-300 to-teal-300 px-5 py-2 text-xs font-bold tracking-wider text-slate-950 uppercase transition hover:brightness-110 disabled:opacity-45"
-          >
-            {saving
-              ? "Saving…"
-              : isAppleTouch
-                ? "Save / Share PNG"
-                : "Download PNG"}
-          </button>
+          <div className="flex items-center gap-2">
+            {isNativeIos && (
+              <button
+                type="button"
+                onClick={shareNativeFile}
+                disabled={!previewUrl || rendering || loadingTrans || saving}
+                className="font-mono-tech rounded-xl border border-white/20 bg-white/[0.04] px-3.5 py-2 text-xs font-semibold tracking-wider text-slate-200 uppercase transition hover:bg-white/10 disabled:opacity-45"
+              >
+                Share
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={saveOrDownloadPng}
+              disabled={!previewUrl || rendering || loadingTrans || saving}
+              className="font-mono-tech rounded-xl border border-amber-300/40 bg-gradient-to-r from-amber-400 via-amber-300 to-teal-300 px-5 py-2 text-xs font-bold tracking-wider text-slate-950 uppercase transition hover:brightness-110 disabled:opacity-45"
+            >
+              {saving
+                ? "Saving…"
+                : isNativeIos
+                  ? "Save to Photos"
+                  : isAppleTouch
+                    ? "Save / Share PNG"
+                    : "Download PNG"}
+            </button>
+          </div>
         </footer>
       </div>
     </div>
