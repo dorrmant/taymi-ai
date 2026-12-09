@@ -459,8 +459,12 @@ export async function hybridRetrieve(
       : [];
 
   const [semanticHits, hydeHits] = await Promise.all([
-    queryVectors[0] ? searchQdrant(queryVectors[0], env, options.bookId, poolLimit) : Promise.resolve([]),
-    queryVectors[1] ? searchQdrant(queryVectors[1], env, options.bookId, poolLimit) : Promise.resolve([]),
+    queryVectors[0]
+      ? searchQdrant(queryVectors[0], env, options.bookId, Math.max(25, poolLimit))
+      : Promise.resolve([]),
+    queryVectors[1]
+      ? searchQdrant(queryVectors[1], env, options.bookId, Math.max(30, poolLimit))
+      : Promise.resolve([]),
   ]);
 
   // Reciprocal Rank Fusion (RRF) weighted toward proximity, full concept co-occurrence, and HyDE
@@ -488,9 +492,12 @@ export async function hybridRetrieve(
     .sort((a, b) => b[1] - a[1])
     .map(([id]) => id);
 
-  // Fetch top candidate pool and rerank by verified concept coverage + exclusion checks
+  // Fetch top candidate pool (blending top RRF hits + top HyDE/semantic hits so vague queries reach Stage-2!)
   const candidatePoolSize = Math.min(80, Math.max(offset + topK + 20, 45));
-  const candidateIds = preRanked.slice(0, candidatePoolSize);
+  const candidateIdSet = new Set(preRanked.slice(0, candidatePoolSize));
+  for (const h of hydeHits.slice(0, 10)) candidateIdSet.add(h.id);
+  for (const h of semanticHits.slice(0, 8)) candidateIdSet.add(h.id);
+  const candidateIds = Array.from(candidateIdSet);
   const chunkMap = await fetchChunksByIds(db, candidateIds);
 
   const normExcludes = excludeTerms.map((t) => normalizeArabic(t)).filter(Boolean);
@@ -510,15 +517,27 @@ export async function hybridRetrieve(
     .sort((a, b) => (b.cov !== a.cov ? b.cov - a.cov : b.score - a.score))
     .map((item) => item.id);
 
-  // Stage-2 Relevance Reranker on top candidates (skipped on pagination offset>0 or pure exact phrases)
+  // Stage-2 Relevance Reranker blending top FTS/RRF hits + top HyDE hits
   if (
     offset === 0 &&
     !power.isPureArabicPower &&
     exactPhrases.length === 0 &&
     rerankedIds.length > 2
   ) {
-    const topPool = rerankedIds
-      .slice(0, 18)
+    const stage2Ids: string[] = [];
+    const seenS2 = new Set<string>();
+    const addS2 = (id: string) => {
+      if (!seenS2.has(id) && chunkMap.has(id) && stage2Ids.length < 18) {
+        seenS2.add(id);
+        stage2Ids.push(id);
+      }
+    };
+    rerankedIds.slice(0, 10).forEach(addS2);
+    hydeHits.slice(0, 6).forEach((h) => addS2(h.id));
+    semanticHits.slice(0, 4).forEach((h) => addS2(h.id));
+    rerankedIds.forEach(addS2);
+
+    const topPool = stage2Ids
       .map((id) => chunkMap.get(id))
       .filter((r): r is DbChunkRow => Boolean(r));
     const stage2Order = await rerankPassages(power.plainQuery || effectiveText, topPool, env);
