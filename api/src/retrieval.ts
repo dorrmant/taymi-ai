@@ -8,6 +8,7 @@ import {
   normalizeArabic,
   parsePowerQueryOperators,
 } from "./arabic";
+import { rerankPassages } from "./llm";
 import { ChunkSource, Env, QueryExpansion } from "./types";
 
 interface DbChunkRow {
@@ -32,14 +33,19 @@ interface QdrantHit {
   };
 }
 
-export async function embedQuery(text: string, env: Env): Promise<number[] | null> {
-  if (!env.AI) return null;
+export async function embedQueries(texts: string[], env: Env): Promise<number[][]> {
+  if (!env.AI || texts.length === 0) return [];
   try {
-    const res = await env.AI.run("@cf/baai/bge-m3", { text: [text] });
-    return res?.data?.[0] ?? null;
+    const res = await env.AI.run("@cf/baai/bge-m3", { text: texts });
+    return res?.data ?? [];
   } catch {
-    return null;
+    return [];
   }
+}
+
+export async function embedQuery(text: string, env: Env): Promise<number[] | null> {
+  const vecs = await embedQueries([text], env);
+  return vecs[0] ?? null;
 }
 
 export async function searchQdrant(
@@ -410,12 +416,18 @@ export async function hybridRetrieve(
     : expansion.arabic_exact;
   const broadTerms = expansion.arabic_broad;
 
-  const vectorPromise =
-    options.mode === "fts" || !env.QDRANT_URL || !effectiveText || power.isPureArabicPower
-      ? Promise.resolve(null)
-      : embedQuery(power.plainQuery || effectiveText, env);
+  const embedTexts: string[] = [];
+  if (options.mode !== "fts" && env.QDRANT_URL && effectiveText && !power.isPureArabicPower) {
+    embedTexts.push(power.plainQuery || effectiveText);
+    if (expansion.hyde_arabic && containsArabic(expansion.hyde_arabic)) {
+      embedTexts.push(expansion.hyde_arabic);
+    }
+  }
 
-  const [phraseHits, nearHits, conceptAndHits, pairHitLists, broadHits, queryVector] =
+  const vectorPromise =
+    embedTexts.length > 0 ? embedQueries(embedTexts, env) : Promise.resolve([]);
+
+  const [phraseHits, nearHits, conceptAndHits, pairHitLists, broadHits, queryVectors] =
     await Promise.all([
       phraseExpr
         ? runRawFtsQuery(db, phraseExpr, options.bookId, poolLimit, options.vol)
@@ -446,11 +458,12 @@ export async function hybridRetrieve(
       ? await searchFts(db, exactTerms, options.bookId, Math.min(50, poolLimit), options.vol)
       : [];
 
-  const semanticHits = queryVector
-    ? await searchQdrant(queryVector, env, options.bookId, poolLimit)
-    : [];
+  const [semanticHits, hydeHits] = await Promise.all([
+    queryVectors[0] ? searchQdrant(queryVectors[0], env, options.bookId, poolLimit) : Promise.resolve([]),
+    queryVectors[1] ? searchQdrant(queryVectors[1], env, options.bookId, poolLimit) : Promise.resolve([]),
+  ]);
 
-  // Reciprocal Rank Fusion (RRF) weighted heavily toward proximity & full concept co-occurrence
+  // Reciprocal Rank Fusion (RRF) weighted toward proximity, full concept co-occurrence, and HyDE
   const rrfScores = new Map<string, number>();
   const hitTypes = new Map<string, Set<"keyword" | "semantic">>();
 
@@ -468,7 +481,8 @@ export async function hybridRetrieve(
   pairHitLists.forEach((list) => list.forEach((h, i) => addScore(h.id, i, 1.35, "keyword")));
   fallbackOrHits.forEach((h, i) => addScore(h.id, i, concepts.length > 0 ? 0.5 : 1.35, "keyword"));
   broadHits.forEach((h, i) => addScore(h.id, i, 0.7, "keyword"));
-  semanticHits.forEach((h, i) => addScore(h.id, i, 1.0, "semantic"));
+  semanticHits.forEach((h, i) => addScore(h.id, i, 0.9, "semantic"));
+  hydeHits.forEach((h, i) => addScore(h.id, i, 1.3, "semantic"));
 
   const preRanked = Array.from(rrfScores.entries())
     .sort((a, b) => b[1] - a[1])
@@ -480,7 +494,7 @@ export async function hybridRetrieve(
   const chunkMap = await fetchChunksByIds(db, candidateIds);
 
   const normExcludes = excludeTerms.map((t) => normalizeArabic(t)).filter(Boolean);
-  const rerankedIds = candidateIds
+  let rerankedIds = candidateIds
     .map((id) => {
       const row = chunkMap.get(id);
       const baseScore = rrfScores.get(id) ?? 0;
@@ -495,6 +509,24 @@ export async function hybridRetrieve(
     .filter((item) => item.score >= 0)
     .sort((a, b) => (b.cov !== a.cov ? b.cov - a.cov : b.score - a.score))
     .map((item) => item.id);
+
+  // Stage-2 Relevance Reranker on top candidates (skipped on pagination offset>0 or pure exact phrases)
+  if (
+    offset === 0 &&
+    !power.isPureArabicPower &&
+    exactPhrases.length === 0 &&
+    rerankedIds.length > 2
+  ) {
+    const topPool = rerankedIds
+      .slice(0, 18)
+      .map((id) => chunkMap.get(id))
+      .filter((r): r is DbChunkRow => Boolean(r));
+    const stage2Order = await rerankPassages(power.plainQuery || effectiveText, topPool, env);
+    if (stage2Order && stage2Order.length > 0) {
+      const inStage2 = new Set(stage2Order);
+      rerankedIds = [...stage2Order, ...rerankedIds.filter((id) => !inStage2.has(id))];
+    }
+  }
 
   const hasMore = preRanked.length > offset + topK;
   const rankedIds = rerankedIds.slice(offset, offset + topK);

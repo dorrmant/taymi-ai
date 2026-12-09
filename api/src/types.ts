@@ -8,6 +8,8 @@ export interface Env {
   QDRANT_COLLECTION: string;
   GROQ_API_KEY?: string;
   GEMINI_API_KEY?: string;
+  JINA_API_KEY?: string;
+  HF_API_KEY?: string;
   GROQ_FAST_MODEL: string;
   GROQ_REASON_MODEL: string;
   GEMINI_MODEL: string;
@@ -55,5 +57,6 @@ export interface QueryExpansion {
   concepts?: string[][];
   exact_phrases?: string[];
   exclude_terms?: string[];
+  hyde_arabic?: string;
   complexity: "simple" | "comparative";
 }

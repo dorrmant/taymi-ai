@@ -117,10 +117,12 @@ export default {
         includeNeighbors: false,
       });
 
+      const { hyde_arabic: _omitHyde, ...clientExpansion } = expansion;
+
       return jsonResp(
         {
           query: q,
-          expansion,
+          expansion: clientExpansion,
           resolvedFilter: {
             bookId: parsed.bookId ?? null,
             bookTitle: parsed.matchedBookTitle ?? null,
@@ -235,7 +237,7 @@ export default {
         }.`;
 
       const cacheKey = await sha256Hex(
-        `v4::${provider}::${depth ?? "auto"}::${query.toLowerCase()}::${explicitBookId ?? "ALL"}::v${
+        `v5::${provider}::${depth ?? "auto"}::${query.toLowerCase()}::${explicitBookId ?? "ALL"}::v${
           explicitVol ?? ""
         }::p${explicitPage ?? ""}`
       );
@@ -327,9 +329,11 @@ export default {
               includeNeighbors: true,
             });
 
+            const { hyde_arabic: _omitHyde, ...clientExpansion } = expansion;
+
             await send("sources", {
               sources: retrieval.sources,
-              expansion,
+              expansion: clientExpansion,
               resolvedFilter: {
                 bookId: parsed.bookId ?? null,
                 bookTitle: parsed.matchedBookTitle ?? null,

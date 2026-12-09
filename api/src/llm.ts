@@ -33,14 +33,16 @@ const ARABIC_STOPWORDS = new Set([
 ]);
 
 const EXPANSION_SYSTEM_PROMPT = `You are a Classical Arabic search query expander for Ibn Taymiyya's works (d. 728 AH / 1328 CE).
-Decompose any query into independent Classical Arabic FTS5 concept groups so every key person, sect, place, and legal/theological verb MUST co-occur.
+Use authentic Mamluk/Classical Islamic Arabic terminology rather than modern calques (e.g. Mongols -> التتار/المغول; Yasa law -> الياسق; music -> السماع/المعازف; resolve clear historical allusions like companions/rulers when helpful).
+NEVER put multi-word phrases inside concepts unless an indivisible proper name like "علي بن أبي طالب" — keep concept terms focused!
 Output ONLY valid JSON with:
-- "concepts": array of 1-4 independent concept groups (string[][]). Each inner array holds 2-6 Classical Arabic forms/synonyms for ONE concept (include Classical equivalents, e.g. "music" -> ["السماع", "المعازف", "الغناء", "اللهو"]; for "Ali" include ["علي بن أبي طالب", "عليا", "علي", "أبو تراب"]; include active/passive verb roots and masdars; NEVER omit any named person, sect, place, or action verb like "ordered" ["أمر", "أمره"]; NEVER include "ابن تيمية", "شيخ الإسلام", or "فتوى"; NEVER merge two distinct concepts into one inner array).
+- "concepts": array of 1-4 independent concept groups (string[][]). Each inner array holds 2-6 Classical Arabic forms/synonyms for ONE concept (for "Ali" include ["علي بن أبي طالب", "عليا", "علي", "أبو تراب"]; include active/passive verb roots and masdars like ["أبى", "رفض", "امتنع"] or ["أمر", "أمره"]; NEVER include "ابن تيمية", "شيخ الإسلام", "قال", or "فتوى"; NEVER merge two distinct concepts into one inner array).
   Examples:
   * "Ibn Taymiyya ruling on intention in prayer" -> [["النية", "نية", "ينوي", "القصد"], ["الصلاة", "صلاة", "المصلي"]]
   * "fighting the Mongols fatwa" -> [["التتار", "تتار", "المغول"], ["قتال", "يقاتل", "جهاد", "قتالهم"]]
-- "arabic_exact": flat array of 4-6 most important Arabic terms across the concepts.
+- "arabic_exact": flat array of 4-6 single Arabic words across concepts.
 - "arabic_broad": array of 2-4 related thematic single Arabic words.
+- "hyde_arabic": concise 2-3 sentence Classical Arabic passage (35-65 words) written directly in Ibn Taymiyya's authentic scholarly prose addressing the user's question (NEVER start with قال ابن تيمية — start directly with وأما... or فصل...; use exact classical terminology so dense vector matching hits the right chapter).
 - "complexity": "comparative" if the question asks to compare books, trace arguments, list all positions, or distinguish views; otherwise "simple".`;
 
 function sanitizeConceptGroups(rawConcepts: unknown): string[][] {
@@ -110,12 +112,18 @@ function finalizeExpansion(
     ])
   ).slice(0, 12);
 
+  const hydeArabic =
+    typeof parsed.hyde_arabic === "string" && containsArabic(parsed.hyde_arabic)
+      ? parsed.hyde_arabic.trim().slice(0, 600)
+      : undefined;
+
   return {
     arabic_exact: flatExact,
     arabic_broad: Array.from(new Set(broadList)).slice(0, 6),
     concepts,
     exact_phrases: power.phrases.filter((p) => containsArabic(p)),
     exclude_terms: power.excluded.filter((e) => containsArabic(e)),
+    hyde_arabic: hydeArabic,
     complexity: parsed.complexity === "comparative" ? "comparative" : complexityFallback,
   };
 }
@@ -192,7 +200,7 @@ export async function expandQueryToArabic(query: string, env: Env): Promise<Quer
           model: expanderModel,
           ...(expanderModel.includes("gpt-oss") ? { reasoning_effort: "low" } : {}),
           temperature: 0,
-          max_tokens: 520,
+          max_tokens: 760,
           response_format: { type: "json_object" },
           messages: [
             { role: "system", content: EXPANSION_SYSTEM_PROMPT },
@@ -553,6 +561,174 @@ export async function translatePassage(
       }
     } catch {
       // fall through
+    }
+  }
+
+  return null;
+}
+
+export interface RerankCandidate {
+  id: string;
+  title_en: string;
+  breadcrumb?: string | null;
+  text_original: string;
+}
+
+/**
+ * Stage-2 Cross-Reranker:
+ * Uses Jina (`jina-reranker-v2-base-multilingual`) or HuggingFace (`BAAI/bge-reranker-v2-m3`)
+ * if keys are configured, or falls back to a fast built-in Groq listwise relevance reranker.
+ */
+export async function rerankPassages(
+  query: string,
+  candidates: RerankCandidate[],
+  env: Env
+): Promise<string[] | null> {
+  if (candidates.length <= 2) return null;
+  const pool = candidates.slice(0, 18);
+
+  // 1. Optional Jina Reranker v2 Multilingual (open-weight multilingual cross-encoder)
+  if (env.JINA_API_KEY) {
+    try {
+      const resp = await fetch("https://api.jina.ai/v1/rerank", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${env.JINA_API_KEY}`,
+        },
+        signal: AbortSignal.timeout(2800),
+        body: JSON.stringify({
+          model: "jina-reranker-v2-base-multilingual",
+          query,
+          documents: pool.map((c) => `${c.title_en}: ${c.text_original.slice(0, 650)}`),
+          top_n: pool.length,
+        }),
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as { results?: Array<{ index: number }> };
+        if (Array.isArray(data.results) && data.results.length > 0) {
+          const ordered = data.results
+            .map((r) => pool[r.index]?.id)
+            .filter((id): id is string => Boolean(id));
+          if (ordered.length > 0) return ordered;
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // 2. Optional HuggingFace BAAI/bge-reranker-v2-m3
+  if (env.HF_API_KEY) {
+    try {
+      const scores = await fetch(
+        "https://api-inference.huggingface.co/models/BAAI/bge-reranker-v2-m3",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${env.HF_API_KEY}`,
+          },
+          signal: AbortSignal.timeout(3000),
+          body: JSON.stringify({
+            inputs: pool.map((c) => ({
+              text: query,
+              text_pair: c.text_original.slice(0, 600),
+            })),
+          }),
+        }
+      );
+      if (scores.ok) {
+        const raw = (await scores.json()) as Array<Array<{ score: number }>> | Array<{ score: number }>;
+        if (Array.isArray(raw) && raw.length === pool.length) {
+          const paired = pool.map((c, idx) => {
+            const entry = raw[idx];
+            const score = Array.isArray(entry) ? entry[0]?.score ?? 0 : (entry as { score?: number })?.score ?? 0;
+            return { id: c.id, score };
+          });
+          return paired.sort((a, b) => b.score - a.score).map((p) => p.id);
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // 3. Built-in Groq listwise snippet reranker (zero extra API key needed)
+  if (!env.GROQ_API_KEY) return null;
+
+  const snippetLines = pool.map((c, idx) => {
+    const clean = c.text_original.replace(/@Q[BE]@/g, "").replace(/\s+/g, " ").trim().slice(0, 260);
+    return `[${idx}] (${c.title_en}${c.breadcrumb ? ` | ${c.breadcrumb.slice(0, 50)}` : ""}): ${clean}`;
+  });
+
+  const rerankPrompt = `Rank these Classical Arabic passages by how directly they answer or document: "${query}".
+Put directly relevant passages first inside "ranked", and clearly unrelated/noise passages in "irrelevant".
+Output ONLY valid JSON: {"ranked": [int...], "irrelevant": [int...]}
+
+Passages:
+${snippetLines.join("\n")}`;
+
+  const modelsToTry = [env.GROQ_FAST_MODEL || "qwen/qwen3.8-27b", env.GROQ_REASON_MODEL || "openai/gpt-oss-120b"];
+  for (const model of modelsToTry) {
+    try {
+      const resp = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${env.GROQ_API_KEY}`,
+        },
+        signal: AbortSignal.timeout(2800),
+        body: JSON.stringify({
+          model,
+          ...(model.includes("gpt-oss") ? { reasoning_effort: "low" } : {}),
+          temperature: 0,
+          max_tokens: 260,
+          response_format: { type: "json_object" },
+          messages: [
+            {
+              role: "system",
+              content: "You are a strict relevance reranker for Ibn Taymiyya Arabic search results. Output only JSON.",
+            },
+            { role: "user", content: rerankPrompt },
+          ],
+        }),
+      });
+      if (!resp.ok) continue;
+      const data = (await resp.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const raw = data.choices?.[0]?.message?.content;
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as { ranked?: unknown; irrelevant?: unknown };
+      const rankedIdxs = Array.isArray(parsed.ranked) ? parsed.ranked : [];
+      const irrelIdxs = Array.isArray(parsed.irrelevant) ? parsed.irrelevant : [];
+
+      const seen = new Set<number>();
+      const validRanked: string[] = [];
+      const validIrrel: string[] = [];
+
+      for (const n of rankedIdxs) {
+        if (typeof n === "number" && Number.isInteger(n) && n >= 0 && n < pool.length && !seen.has(n)) {
+          seen.add(n);
+          validRanked.push(pool[n].id);
+        }
+      }
+      for (const n of irrelIdxs) {
+        if (typeof n === "number" && Number.isInteger(n) && n >= 0 && n < pool.length && !seen.has(n)) {
+          seen.add(n);
+          validIrrel.push(pool[n].id);
+        }
+      }
+      const leftover = pool
+        .map((c, idx) => ({ id: c.id, idx }))
+        .filter((item) => !seen.has(item.idx))
+        .map((item) => item.id);
+
+      const finalOrder = [...validRanked, ...leftover, ...validIrrel];
+      if (finalOrder.length > 0) return finalOrder;
+    } catch {
+      // try fallback model
     }
   }
 

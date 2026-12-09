@@ -592,25 +592,6 @@ export default function HomePage() {
           ))}
         </div>
 
-        <div className="font-mono-tech mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-500">
-          <span className="text-amber-300/80 uppercase">PRECISE QUERY FORM:</span>
-          <span>
-            <code className="text-slate-300">&quot;exact phrase&quot;</code> quote
-          </span>
-          <span>
-            <code className="text-slate-300">term1 AND term2</code> both in chunk
-          </span>
-          <span>
-            <code className="text-slate-300">term1 NEAR term2</code> nearby
-          </span>
-          <span>
-            <code className="text-slate-300">-term</code> exclude
-          </span>
-          <span>
-            <code className="text-slate-300">Book vol X p Y</code> jump to page
-          </span>
-        </div>
-
         {history.length > 0 && (
           <div className="mt-3.5 flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-3">
             <span className="font-mono-tech text-[10px] tracking-wider text-slate-500 uppercase">
